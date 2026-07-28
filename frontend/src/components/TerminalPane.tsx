@@ -8,6 +8,7 @@ import { useKeyboardModifier } from '../hooks/useKeyboardModifier';
 import { useMobileKeyboard } from '../hooks/useMobileKeyboard';
 import { useKoreanIME } from '../hooks/useKoreanIME';
 import { useTerminalSocket } from '../hooks/useTerminalSocket';
+import { decodeOsc52Payload, writeToClipboard } from '../lib/clipboard';
 import { DEFAULT_TERMINAL_THEME_ID, getTerminalTheme, getTerminalThemeMeta } from '../lib/terminalThemes';
 import { downloadDebugBundle } from '../lib/debug';
 
@@ -214,6 +215,30 @@ export default function TerminalPane({
       if (event.ctrlKey && event.shiftKey && (key === 'c' || key === 'v')) {
         return false;
       }
+      return true;
+    });
+
+    // OSC 52: apps running in the PTY (Claude Code copy-on-select, opencode
+    // copy, tmux clipboard=osc52, vim `:set clipboard=osc52`) copy by emitting
+    // ESC ] 52 ; c ; <base64> BEL. Without a handler xterm silently drops it,
+    // so the OS clipboard never updates and a paste yields whatever was copied
+    // outside gosok. We honour writes only and ignore read requests ("?") so a
+    // program can't exfiltrate the clipboard. `writeToClipboard` transparently
+    // falls back from the async Clipboard API (HTTPS / localhost only) to
+    // `document.execCommand('copy')` on plain-HTTP LAN origins where
+    // navigator.clipboard is undefined.
+    terminal.parser.registerOscHandler(52, (data) => {
+      let text: string | null;
+      try {
+        text = decodeOsc52Payload(data);
+      } catch (err) {
+        console.warn('[terminal] OSC 52 payload decode failed', err);
+        return true;
+      }
+      if (text === null) return true; // read request — never honour
+      void writeToClipboard(text).catch((err) => {
+        console.warn('[terminal] OSC 52 clipboard write failed', err);
+      });
       return true;
     });
 
