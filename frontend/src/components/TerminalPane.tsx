@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState, type ClipboardEvent } from 'r
 import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { ArrowDown, Bug, RefreshCw } from 'lucide-react';
+import { ArrowDown, Bug, ClipboardCopy, RefreshCw } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import { useKeyboardModifier } from '../hooks/useKeyboardModifier';
 import { useMobileKeyboard } from '../hooks/useMobileKeyboard';
 import { useKoreanIME } from '../hooks/useKoreanIME';
 import { useTerminalSocket } from '../hooks/useTerminalSocket';
+import { clearManualCopyHandler, completeManualCopy, decodeOsc52Payload, setManualCopyHandler, writeOsc52 } from '../lib/clipboard';
+import { shouldApplyClickResult, shouldDispatchOsc52 } from './TerminalPane.lifecycle';
 import { DEFAULT_TERMINAL_THEME_ID, getTerminalTheme, getTerminalThemeMeta } from '../lib/terminalThemes';
 import { downloadDebugBundle } from '../lib/debug';
 
@@ -20,6 +22,11 @@ interface TerminalPaneProps {
   fontFamily?: string;
   themeId?: string;
   visible?: boolean;
+  /** ID of the currently-active terminal tab in ProjectView. The OSC 52
+   *  clipboard hook is installed only when this equals `tabId` AND `visible`
+   *  is true; inactive tabs perform zero clipboard work and never render a
+   *  manual-copy prompt. */
+  activeTabId?: string | null;
   onSendDataReady?: (fn: (data: string) => void) => void;
   onTitleChange?: (title: string) => void;
   onSelectModeReady?: (fn: () => void) => void;
@@ -37,6 +44,7 @@ export default function TerminalPane({
   fontFamily = DEFAULT_FONT_FAMILY,
   themeId = DEFAULT_TERMINAL_THEME_ID,
   visible,
+  activeTabId,
   onSendDataReady,
   onTitleChange,
   onSelectModeReady,
@@ -44,6 +52,11 @@ export default function TerminalPane({
   activeModifier,
   onModifierUsed,
 }: TerminalPaneProps) {
+  // An OSC 52 hook is only meaningful on the active tab. ProjectView
+  // always renders every pane it owns (with `visibility` toggled via CSS
+  // + `pointerEvents`), so all panes stay mounted but only the active one
+  // performs clipboard side effects and surfaces the manual-copy prompt.
+  const isActive = visible === true && activeTabId === tabId;
   const themeMeta = getTerminalThemeMeta(themeId);
   const themeBg = themeMeta.theme.background ?? '#eff1f5';
   const themeFg = themeMeta.theme.foreground ?? '#4c4f69';
@@ -61,6 +74,51 @@ export default function TerminalPane({
   const [selectText, setSelectText] = useState('');
   const [pasteMode, setPasteMode] = useState(false);
   const pasteTextareaRef = useRef<HTMLTextAreaElement>(null);
+  // Manual-copy fallback. The shape encodes whether the prompt is open and,
+  // if so, whether the last user click succeeded (`pending` only) or failed
+  // (`preview` + the actual text, so the user can select-and-copy manually).
+  //   - `null`                 → no prompt; do nothing.
+  //   - `{ pending: text }`    → user has not clicked Copy yet. Show button.
+  //   - `{ preview: text }`   → user clicked but both browser APIs failed.
+  //                             Show selectable readonly text + failure hint.
+  type ManualCopyState =
+    | null
+    | { kind: 'pending'; text: string }
+    | { kind: 'preview'; text: string };
+  const [manualCopyState, setManualCopyState] = useState<ManualCopyState>(null);
+  const manualCopyButtonRef = useRef<HTMLButtonElement>(null);
+  // Convenience setters used by the hook and the click handler. They
+  // collapse into a single state setter so callers don't have to know the
+  // discriminated-union shape.
+  const showManualCopyPrompt = useCallback((text: string) => {
+    setManualCopyState({ kind: 'pending', text });
+  }, []);
+  const showManualCopyPreview = useCallback((text: string) => {
+    setManualCopyState({ kind: 'preview', text });
+  }, []);
+  const clearManualCopy = useCallback(() => setManualCopyState(null), []);
+
+  // Stable per-pane identifier. Generated once at mount and reused for
+  // every OSC 52 dispatch + manual-copy handler registration so that
+  // escalations dispatch only to *this* pane's UI handler.
+  const paneIdRef = useRef<symbol>(Symbol(`manual-copy-${tabId}`));
+  // Lifecycle generation. Bumped on every mount/cleanup cycle of the
+  // manual-copy effect so that an async OSC 52 dispatch completing *after*
+  // the pane has been deactivated (and re-mounted on a later active
+  // switch) cannot re-surface a stale prompt on the new mount.
+  const generationRef = useRef(0);
+  // Mutable ref that mirrors `isActive` so the xterm OSC 52 callback
+  // (registered once at mount and never re-registered) reads the *current*
+  // activation state on every invocation.
+  const isActiveRef = useRef<boolean>(isActive);
+  isActiveRef.current = isActive;
+  // The generation *as registered with the clipboard module*. While the
+  // pane is inactive the ref is null; on re-activation the manual-copy
+  // effect sets it to the new generation. OSC 52 callbacks use this to
+  // gate writeOsc52 calls to *currently-registered* generations only —
+  // closing the small race where an OSC arrives between the reactivation
+  // render and the next effect run.
+  const registeredGenerationRef = useRef<number | null>(null);
 
   const scrollToBottom = useCallback(() => {
     terminalRef.current?.scrollToBottom();
@@ -217,6 +275,39 @@ export default function TerminalPane({
       return true;
     });
 
+    // OSC 52: apps running in the PTY (Claude Code copy-on-select, opencode
+    // copy, tmux clipboard=osc52, vim `:set clipboard=osc52`) copy by emitting
+    // ESC ] 52 ; c ; <base64> BEL. Without a handler xterm silently drops it,
+    // so the OS clipboard never updates and a paste yields whatever was copied
+    // outside gosok. We honour writes only and ignore read requests ("?") so a
+    // program can't exfiltrate the clipboard.
+    //
+    // The callback closure must read the *current* `isActive` at dispatch
+    // time, not the value captured at handler-registration time — the
+    // terminal instance outlives any single tab activation. We read it via
+    // a ref so the always-on xterm callback never needs to be re-registered
+    // when the active tab changes. Inactive tabs do zero clipboard work
+    // (no writeText, no execCommand, no manual-copy prompt) and return
+    // immediately so xterm doesn't queue the sequence for later.
+    terminal.parser.registerOscHandler(52, (data) => {
+      const generation = registeredGenerationRef.current;
+      if (!shouldDispatchOsc52(isActiveRef.current, generation)) return true; // inactive / unregistered — swallow
+      let text: string | null;
+      try {
+        text = decodeOsc52Payload(data);
+      } catch (err) {
+        console.warn('[terminal] OSC 52 payload decode failed', err);
+        return true;
+      }
+      if (text === null) return true; // read request — never honour
+      void writeOsc52(paneIdRef.current, generation!, text).then(({ strategy, dispatched, manualPrompt }) => {
+        if (!dispatched && !manualPrompt) {
+          console.warn('[terminal] OSC 52 clipboard write was not dispatched', { strategy });
+        }
+      });
+      return true;
+    });
+
     (window as unknown as { __GOSOK_TERMINAL__?: Terminal }).__GOSOK_TERMINAL__ = terminal;
 
     try {
@@ -281,6 +372,87 @@ export default function TerminalPane({
   useEffect(() => {
     onPasteReady?.(handlePaste);
   }, [handlePaste, onPasteReady]);
+
+  // Install / tear down the manual-copy hook ONLY when this pane is the
+  // active tab. Tagged with `paneIdRef.current` so escalations dispatch
+  // to *only this pane's* UI handler and never leak to a sibling tab.
+  //
+  // Each (re)activation increments `generationRef` so that an OSC 52
+  // dispatch in-flight when the pane goes inactive gets a stale
+  // generation value; the corresponding manual-copy escalation in the
+  // clipboard module drops it instead of dispatching to the new mount's
+  // handler. `registeredGenerationRef` is mirrored to the value the
+  // clipboard module knows about, so the OSC 52 callback can gate
+  // `writeOsc52` calls on a live registration rather than racing the
+  // effect that installs it.
+  //
+  // The cleanup additionally drops any pending manual-copy request
+  // owned by this pane, and clears any local prompt state so a stale
+  // prompt cannot appear after the user switches away (and would not
+  // be re-displayed on the next mount either).
+  useEffect(() => {
+    if (!isActive) {
+      // Pane going inactive: clear local state immediately so the
+      // prompt doesn't linger, bump the generation so any in-flight
+      // dispatch from a previous mount is invalidated, and null the
+      // registered-generation ref so subsequent OSC callbacks swallow.
+      setManualCopyState(null);
+      generationRef.current += 1;
+      registeredGenerationRef.current = null;
+      return;
+    }
+    const paneId = paneIdRef.current;
+    generationRef.current += 1;
+    const thisGeneration = generationRef.current;
+    registeredGenerationRef.current = thisGeneration;
+    setManualCopyHandler(paneId, thisGeneration, (text) => showManualCopyPrompt(text));
+    return () => {
+      clearManualCopyHandler(paneId);
+      registeredGenerationRef.current = null;
+    };
+  }, [isActive, showManualCopyPrompt]);
+
+  const handleManualCopyClick = useCallback(async () => {
+    if (manualCopyState === null || manualCopyState.kind !== 'pending') return;
+    // Lifecycle guard: capture the generation + active state at click
+    // start. If the pane is deactivated (or remounted with a new
+    // generation) before `completeManualCopy` resolves, the callback
+    // result is stale and must NOT mutate local state — otherwise a
+    // switched-away tab would suddenly re-show a preview/prompt that
+    // belongs to a tab the user can no longer see.
+    const generationAtClick = generationRef.current;
+    const activeAtClick = isActiveRef.current;
+    const text = manualCopyState.text;
+    const ok = await completeManualCopy(paneIdRef.current, text);
+    if (!shouldApplyClickResult(activeAtClick, generationAtClick, isActiveRef.current, generationRef.current)) {
+      return; // pane changed — drop the result
+    }
+    if (ok) {
+      clearManualCopy();
+    } else {
+      showManualCopyPreview(text);
+    }
+  }, [manualCopyState, clearManualCopy, showManualCopyPreview]);
+
+  const handleManualCopyRetry = useCallback(async () => {
+    if (manualCopyState === null || manualCopyState.kind !== 'preview') return;
+    // Same lifecycle guard as `handleManualCopyClick` — Retry runs the
+    // same completeManualCopy call, so a tab switch during the retry
+    // round-trip must drop the result.
+    const generationAtClick = generationRef.current;
+    const activeAtClick = isActiveRef.current;
+    const text = manualCopyState.text;
+    const ok = await completeManualCopy(paneIdRef.current, text);
+    if (!shouldApplyClickResult(activeAtClick, generationAtClick, isActiveRef.current, generationRef.current)) {
+      return; // pane changed — drop the result
+    }
+    if (ok) {
+      clearManualCopy();
+    }
+    // If the retry also fails, keep the preview state so the user can
+    // either click Retry again, dismiss, or use OS-native Ctrl/Cmd+C on
+    // the focused preview.
+  }, [manualCopyState, clearManualCopy]);
 
   return (
     <div
@@ -383,6 +555,97 @@ export default function TerminalPane({
             }}
           />
         </div>
+      )}
+      {manualCopyState !== null && !selectMode && !pasteMode && (
+        manualCopyState.kind === 'pending' ? (
+          <div
+            className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 flex items-center gap-2 px-3 py-2 rounded-lg shadow-lg backdrop-blur-sm"
+            style={{ background: themeBg, color: themeFg, border: `1px solid ${themeFg}33` }}
+            role="status"
+            aria-live="polite"
+            data-testid="manual-copy-prompt"
+          >
+            <ClipboardCopy size={14} />
+            <span className="text-xs">
+              {manualCopyState.text === ''
+                ? 'Click to clear the clipboard.'
+                : 'Click to copy selection to clipboard.'}
+            </span>
+            <button
+              ref={manualCopyButtonRef}
+              type="button"
+              onClick={handleManualCopyClick}
+              data-testid="manual-copy-button"
+              className="px-2.5 py-1 rounded bg-[var(--ctp-surface2)] hover:bg-[var(--ctp-surface1)] text-xs font-medium cursor-pointer"
+            >
+              {manualCopyState.text === '' ? 'Clear' : 'Copy'}
+            </button>
+            <button
+              type="button"
+              onClick={clearManualCopy}
+              data-testid="manual-copy-dismiss"
+              className="px-2 py-0.5 text-xs cursor-pointer hover:underline"
+            >
+              Dismiss
+            </button>
+          </div>
+        ) : (
+          // Manual copy failed in the click context too. Surface the text
+          // in a selectable readonly <textarea> so the user can use the
+          // OS-native copy gesture (Ctrl/Cmd+C, or right-click → Copy).
+          <div
+            className="absolute bottom-12 left-1/2 -translate-x-1/2 z-20 flex flex-col gap-2 px-3 py-2 rounded-lg shadow-lg backdrop-blur-sm max-w-[80%]"
+            style={{ background: themeBg, color: themeFg, border: `1px solid ${themeFg}33` }}
+            role="alert"
+            aria-live="polite"
+            data-testid="manual-copy-preview"
+          >
+            <div className="flex items-center gap-2">
+              <ClipboardCopy size={14} />
+              <span className="text-xs">
+                {manualCopyState.text === ''
+                  ? 'Browser does not allow clearing the clipboard from this site. The clipboard was not modified.'
+                  : 'Auto-copy failed. Select the text below and press Ctrl/Cmd+C to copy manually.'}
+              </span>
+              <button
+                type="button"
+                onClick={handleManualCopyRetry}
+                data-testid="manual-copy-preview-retry"
+                className="px-2 py-0.5 text-xs cursor-pointer hover:underline"
+              >
+                Retry
+              </button>
+              <button
+                type="button"
+                onClick={clearManualCopy}
+                data-testid="manual-copy-dismiss"
+                className="px-2 py-0.5 text-xs cursor-pointer hover:underline ml-auto"
+              >
+                Dismiss
+              </button>
+            </div>
+            <textarea
+              readOnly
+              value={manualCopyState.text}
+              onFocus={(e) => e.currentTarget.select()}
+              data-testid="manual-copy-preview-textarea"
+              style={{
+                width: '100%',
+                minHeight: '3em',
+                maxHeight: '10em',
+                fontSize: `${fontSize * 0.85}px`,
+                fontFamily,
+                lineHeight: 1.2,
+                color: themeFg,
+                background: themeBg,
+                border: `1px solid ${themeFg}33`,
+                borderRadius: '4px',
+                padding: '4px 6px',
+                resize: 'vertical',
+              }}
+            />
+          </div>
+        )
       )}
     </div>
   );
