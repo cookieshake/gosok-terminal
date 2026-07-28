@@ -715,6 +715,7 @@ export default function ProjectView({ project, pendingTabId, onPendingTabConsume
             <TerminalPane
               key={sessionId}
               tabId={tabId}
+              activeTabId={activeTabId}
               wsUrl={`/api/ws/sessions/${sessionId}/terminal`}
               fontSize={terminalFontSize}
               fontFamily={terminalFontFamily}
